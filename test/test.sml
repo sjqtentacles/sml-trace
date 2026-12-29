@@ -314,6 +314,145 @@ struct
         { name = "b", kind = Trace.Internal, parent = NONE })
       val () = checkBool "tracer: same seed -> same second spanId" (true,
         Trace.SpanId.eq (ts1', ts2'))
+
+      val () = section "explicit and remote parents"
+
+      fun parentHex (s : Trace.span) =
+        case #parentSpanId s of
+            SOME p => Trace.SpanId.toHex p
+          | NONE => "none"
+      fun current t = valOf (Trace.currentSpan t)
+      fun sameTrace (a : Trace.span, b : Trace.span) =
+        Trace.TraceId.eq (#traceId a, #traceId b)
+      fun server parent = { name = "h", kind = Trace.Server, parent = parent }
+
+      val (p1, _) = Trace.startSpan (Trace.init 0w1, server (SOME sid2))
+      val () = checkString "startSpan: parent = SOME on an empty stack"
+        ("00f067aa0ba902b7", parentHex (current p1))
+      (* root > child, then a second child of root while the first is active *)
+      val (q1, qRoot) = Trace.startSpan (Trace.init 0w1, server NONE)
+      val (q2, _) = Trace.startSpan (q1, server NONE)
+      val (q3, _) = Trace.startSpan (q2, server (SOME qRoot))
+      val () = checkString "startSpan: parent = SOME overrides the innermost span"
+        (Trace.SpanId.toHex qRoot, parentHex (current q3))
+      val () = checkBool "startSpan: explicit parent keeps the trace" (true,
+        sameTrace (current q3, current q1))
+      val (q4, _) = Trace.startSpan (q2, server (SOME sid2))
+      val () = checkBool "startSpan: unknown parent stays in the active trace" (true,
+        parentHex (current q4) = "00f067aa0ba902b7"
+        andalso sameTrace (current q4, current q1))
+      val (q5, qDone) = Trace.endSpan (q1, Trace.Ok)
+      val (q6, _) = Trace.startSpan (q5, server (SOME (#spanId qDone)))
+      val () = checkBool "startSpan: finished parent's trace is continued" (true,
+        parentHex (current q6) = Trace.SpanId.toHex qRoot
+        andalso sameTrace (current q6, qDone))
+
+      val remote = valOf (Trace.TraceContext.decode
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+      fun fromRemote t =
+        Trace.startSpanFrom (t, { name = "r", kind = Trace.Server, remote = remote })
+      val (r1, r1Sid) = fromRemote (Trace.init 0w1)
+      val () = checkString "startSpanFrom: continues the remote trace"
+        ("4bf92f3577b34da6a3ce929d0e0e4736",
+         Trace.TraceId.toHex (#traceId (current r1)))
+      val () = checkString "startSpanFrom: remote span is the parent"
+        ("00f067aa0ba902b7", parentHex (current r1))
+      val () = checkBool "startSpanFrom: clock and start time advance" (true,
+        #clock r1 = 1 andalso #startTime (current r1) = 1)
+      val (r2, _) = Trace.startSpan (r1, server NONE)
+      val () = checkBool "startSpanFrom: local children join the remote trace" (true,
+        sameTrace (current r2, current r1)
+        andalso parentHex (current r2) = Trace.SpanId.toHex r1Sid)
+      val (q7, _) = fromRemote q1
+      val () = checkBool "startSpanFrom: ignores the active stack" (true,
+        parentHex (current q7) = "00f067aa0ba902b7"
+        andalso Trace.TraceId.eq (#traceId (current q7), tid2))
+      val (q8, _) = Trace.startSpan (q7, server (SOME qRoot))
+      val () = checkBool "startSpan: explicit parent decides between two traces" (true,
+        sameTrace (current q8, current q1))
+
+      val () = section "OTLP/JSON encoding of attributes, events and status"
+
+      fun exportOne s =
+        case lookup "resourceSpans" (Trace.OtlpExport.toJson [s]) of
+            SOME (JArr [rs]) =>
+              (case lookup "scopeSpans" rs of
+                   SOME (JArr [ss]) =>
+                     (case lookup "spans" ss of SOME (JArr [sp]) => sp | _ => JNull)
+                 | _ => JNull)
+          | _ => JNull
+      fun field k s = Option.getOpt (lookup k (exportOne s), JNull)
+      fun kv (k, tag, v) = JObj [("key", JStr k), ("value", JObj [(tag, v)])]
+
+      val () = checkJson "attributes are KeyValues in insertion order"
+        (JArr [kv ("http.method", "stringValue", JStr "GET"),
+               kv ("http.status", "intValue", JInt 200)],
+         field "attributes" s1)
+      val () = checkJson "no attributes is an empty array" (JArr [], field "attributes" s0)
+      val () = checkJson "events in insertion order, with KeyValue attributes"
+        (JArr [JObj [("name", JStr "e1"), ("timeUnixNano", JInt 11),
+                     ("attributes", JArr [kv ("a", "intValue", JInt 1),
+                                          kv ("b", "boolValue", JBool true)])],
+               JObj [("name", JStr "e2"), ("timeUnixNano", JInt 12),
+                     ("attributes", JArr [])]],
+         field "events"
+           (Trace.addEvent
+              (Trace.addEvent (s0, { name = "e1", time = 11,
+                                     attributes = [("a", Trace.AInt 1),
+                                                   ("b", Trace.ABool true)] }),
+               { name = "e2", time = 12, attributes = [] })))
+
+      val dup = Trace.addAttr (Trace.addAttr (Trace.addAttr
+                  (s0, "k", Trace.AInt 1), "other", Trace.AInt 7), "k", Trace.AInt 2)
+      val () = checkInt "addAttr: setting a key again replaces it"
+        (2, List.length (#attributes dup))
+      val () = checkJson "addAttr: the last value wins and others stay"
+        (JArr [kv ("other", "intValue", JInt 7), kv ("k", "intValue", JInt 2)],
+         field "attributes" dup)
+
+      val () = checkJson "status Unset = code 0" (JObj [("code", JInt 0)], field "status" s0)
+      val () = checkJson "status Ok = code 1" (JObj [("code", JInt 1)], field "status" s3)
+      val () = checkJson "status Error = code 2 with message"
+        (JObj [("code", JInt 2), ("message", JStr "boom")],
+         field "status" (Trace.setStatus (s0, Trace.Error "boom")))
+
+      fun realAttr r = field "attributes" (Trace.addAttr (s0, "x", Trace.AReal r))
+      fun doubleValue v = JArr [kv ("x", "doubleValue", v)]
+      val () = checkJson "NaN attribute" (doubleValue (JStr "NaN"), realAttr (0.0 / 0.0))
+      val () = checkJson "Infinity attribute"
+        (doubleValue (JStr "Infinity"), realAttr Real.posInf)
+      val () = checkJson "-Infinity attribute"
+        (doubleValue (JStr "-Infinity"), realAttr Real.negInf)
+      val () = checkJson "finite real attribute" (doubleValue (JReal 1.5), realAttr 1.5)
+
+      val () = section "lowercase-only traceparent"
+
+      fun decodes s = Option.isSome (Trace.TraceContext.decode s)
+      val () = checkBool "decode rejects uppercase ids" (false,
+        decodes "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01")
+      val () = checkBool "decode rejects one uppercase digit in the traceId" (false,
+        decodes "00-4bf92f3577b34da6a3ce929d0e0E4736-00f067aa0ba902b7-01")
+      val () = checkBool "decode rejects one uppercase digit in the spanId" (false,
+        decodes "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902B7-01")
+      val () = checkBool "decode rejects uppercase flags" (false,
+        decodes "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A")
+      val () = checkBool "decode accepts lowercase flags" (true,
+        decodes "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0a")
+      val () = checkBool "fromHex still takes any case" (true,
+        case Trace.TraceId.fromHex "4BF92F3577B34DA6A3CE929D0E0E4736" of
+            SOME t => Trace.TraceId.eq (t, tid2) | NONE => false)
+
+      val () = section "generated ids are never all-zero"
+
+      (* Seeds whose first SplitMix64 output is 0, for a bare SpanId and for the
+         SpanId of a tracer's first (root) span. *)
+      val () = checkBool "SpanId.generate redraws zero" (false,
+        Trace.SpanId.eq (#1 (Trace.SpanId.generate 0wx61C8864680B583EB),
+                         Trace.SpanId.zero))
+      val () = checkBool "root span id is not zero" (false,
+        Trace.SpanId.eq (#2 (Trace.startSpan (Trace.init 0wx896FFC3D35B725CB,
+                                              server NONE)),
+                         Trace.SpanId.zero))
     in
       ()
     end

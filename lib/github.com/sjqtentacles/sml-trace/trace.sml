@@ -119,8 +119,13 @@ struct
 
     fun generate (seedw : W.word) : t * W.word =
       let
-        val s = R.seed seedw
-        val (w, s1) = R.next s
+        (* Redraw the all-zero id, which W3C declares invalid. (A TraceId needs
+           no such check: SplitMix64 never yields two zero words in a row.) *)
+        fun draw s =
+          case R.next s of
+              (0w0, s1) => draw s1
+            | r => r
+        val (w, s1) = draw (R.seed seedw)
         val (next, _) = R.next s1
       in
         (w, next)
@@ -201,7 +206,7 @@ struct
     end
 
   fun addAttr (s : span, k : string, v : attrValue) : span =
-    setAttrs s ((k, v) :: #attributes s)
+    setAttrs s ((k, v) :: List.filter (fn (k', _) => k' <> k) (#attributes s))
 
   fun addEvent (s : span, e : spanEvent) : span =
     setEvents s (e :: #events s)
@@ -220,20 +225,10 @@ struct
   fun init (seedw : W.word) : tracer =
     { clock = 0, spans = [], current = [], seed = seedw }
 
-  fun startSpan (t : tracer, { name, kind, parent }) : tracer * SpanId.t =
+  (* Push a span with the given trace and parent; seed1 supplies its id. *)
+  fun push (t : tracer, name, kind, traceId, parentSpanId, seed1) =
     let
       val clock = #clock t + 1
-      (* Determine traceId and parentSpanId. *)
-      val (traceId, parentSpanId, seed1) =
-        case #current t of
-            inner :: _ =>
-              (* Child of the innermost span; inherit its traceId. *)
-              let val ps = SOME (#spanId inner)
-              in (#traceId inner, ps, #seed t) end
-          | [] =>
-              (* No active span: start a fresh trace. *)
-              let val (tid, s1) = TraceId.generate (#seed t)
-              in (tid, NONE, s1) end
       val (spanId, seed2) = SpanId.generate seed1
       val sp = start { traceId = traceId, spanId = spanId,
                        parentSpanId = parentSpanId, name = name, kind = kind,
@@ -244,6 +239,38 @@ struct
     in
       (t', spanId)
     end
+
+  fun startSpan (t : tracer, { name, kind, parent }) : tracer * SpanId.t =
+    let
+      (* The span whose trace the new one joins, if any. *)
+      val relative =
+        case (parent, #current t) of
+            (NONE, []) => NONE
+          | (NONE, inner :: _) => SOME inner
+          | (SOME sid, active) =>
+              (case List.find (fn s => SpanId.eq (#spanId s, sid))
+                              (active @ #spans t) of
+                   SOME s => SOME s
+                 | NONE => (case active of [] => NONE | inner :: _ => SOME inner))
+      val parentSpanId =
+        case parent of
+            SOME _ => parent
+          | NONE => Option.map #spanId relative
+      val (traceId, seed1) =
+        case relative of
+            SOME s => (#traceId s, #seed t)
+          | NONE => TraceId.generate (#seed t)   (* start a fresh trace *)
+    in
+      push (t, name, kind, traceId, parentSpanId, seed1)
+    end
+
+  fun startSpanFrom
+        (t : tracer,
+         { name, kind,
+           remote = { traceId, spanId, flags = _ } :
+             { traceId : TraceId.t, spanId : SpanId.t, flags : W8.word } })
+        : tracer * SpanId.t =
+    push (t, name, kind, traceId, SOME spanId, #seed t)
 
   fun endSpan (t : tracer, status : spanStatus) : tracer * span =
     case #current t of
@@ -312,6 +339,8 @@ struct
              orelse String.sub (s, 2) <> #"-"
              orelse String.sub (s, 35) <> #"-"
              orelse String.sub (s, 52) <> #"-"
+             (* W3C hex digits are lowercase only; `fromHex` takes any case. *)
+             orelse CharVector.exists Char.isUpper s
         then NONE
         else
           let
@@ -346,13 +375,21 @@ struct
           Internal => 1 | Server => 2 | Client => 3
         | Producer => 4 | Consumer => 5
 
+    (* OTLP/JSON encodes enum values as integers, never as names. *)
     fun statusToObj st =
       case st of
-          Unset => JObj [("code", JStr "STATUS_CODE_UNSET")]
-        | Ok => JObj [("code", JStr "STATUS_CODE_OK")]
+          Unset => JObj [("code", JInt 0)]
+        | Ok => JObj [("code", JInt 1)]
         | Error msg =>
-            JObj [("code", JStr "STATUS_CODE_ERROR"),
+            JObj [("code", JInt 2),
                   ("message", JStr msg)]
+
+    (* ProtoJSON spells the non-finite doubles as strings. *)
+    fun realToJson r =
+      if Real.isFinite r then JReal r
+      else if Real.isNan r then JStr "NaN"
+      else if r > 0.0 then JStr "Infinity"
+      else JStr "-Infinity"
 
     fun attrValueToJson v =
       case v of
@@ -361,10 +398,12 @@ struct
              IntInf payload (no truncation of the value the int already holds). *)
         | AInt i => JObj [("intValue", JInt (IntInf.fromInt i))]
         | ABool b => JObj [("boolValue", JBool b)]
-        | AReal r => JObj [("doubleValue", JReal r)]
+        | AReal r => JObj [("doubleValue", realToJson r)]
 
+    (* OTLP attributes are a repeated KeyValue. *)
     fun attrsToJson attrs =
-      JObj (List.map (fn (k, v) => (k, attrValueToJson v)) attrs)
+      JArr (List.map (fn (k, v) => JObj [("key", JStr k),
+                                         ("value", attrValueToJson v)]) attrs)
 
     fun eventToJson ({name, time, attributes} : spanEvent) =
       JObj [("name", JStr name),
@@ -389,8 +428,9 @@ struct
            ("startTimeUnixNano", JInt (#startTime s))]
           @ endTime
           @ parent
-          @ [("attributes", attrsToJson (#attributes s)),
-             ("events", JArr (List.map eventToJson (#events s))),
+          (* `addAttr` and `addEvent` cons, so reverse into insertion order. *)
+          @ [("attributes", attrsToJson (List.rev (#attributes s))),
+             ("events", JArr (List.map eventToJson (List.rev (#events s)))),
              ("status", statusToObj (#status s))]
       in
         JObj body

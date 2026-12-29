@@ -36,7 +36,7 @@ sig
   structure SpanId :
   sig
     type t
-    val generate : Word64.word -> t * Word64.word
+    val generate : Word64.word -> t * Word64.word   (* never returns zero *)
     val toHex    : t -> string                       (* 16 lowercase hex chars *)
     val fromHex  : string -> t option
     val eq       : t * t -> bool
@@ -86,6 +86,7 @@ sig
                 kind : spanKind, startTime : IntInf.int } -> span
   (* `finish s endTime` sets endTime and status (default Unset->Ok). *)
   val finish   : span * IntInf.int -> span
+  (* `addAttr (s, k, v)` replaces the value of `k` if it is already set. *)
   val addAttr  : span * string * attrValue -> span
   val addEvent : span * spanEvent -> span
   val setStatus: span * spanStatus -> span
@@ -104,11 +105,25 @@ sig
   (* `startSpan (t, {name, kind, parent})` pushes a new span. If `parent` is
      NONE and the current stack is non-empty, the new span's parent is the
      current innermost span; if the stack is empty, the new span starts a
-     fresh trace (a new TraceId). The Tracer's clock advances by one tick
-     on each startSpan. Returns (tracer', spanId). *)
+     fresh trace (a new TraceId). If `parent` is SOME sid, the new span's
+     parent is sid, and its trace is that of the tracer's span sid; when the
+     tracer has no such span, the trace is chosen as for NONE. (To continue a
+     trace from another process use `startSpanFrom`, which takes its TraceId.)
+     The Tracer's clock advances by one tick on each startSpan. Returns
+     (tracer', spanId). *)
   val startSpan : tracer * { name : string, kind : spanKind,
                              parent : SpanId.t option } ->
                   tracer * SpanId.t
+
+  (* `startSpanFrom (t, {name, kind, remote})` is `startSpan` for a span whose
+     parent is in another process: it continues the trace `remote.traceId` under
+     `remote.spanId`, whatever is on the stack. `remote` is what
+     `TraceContext.decode` returns; spans do not record its flags. *)
+  val startSpanFrom : tracer * { name : string, kind : spanKind,
+                                 remote : { traceId : TraceId.t,
+                                            spanId : SpanId.t,
+                                            flags : Word8.word } } ->
+                      tracer * SpanId.t
 
   (* `endSpan (t, status)` pops the innermost span, marks it finished at the
      current clock, and records it in `spans`. Returns (tracer', poppedSpan). *)
@@ -129,7 +144,7 @@ sig
     val encode : TraceId.t * SpanId.t * Word8.word -> string
 
     (* `decode s` parses a traceparent header. Returns SOME of the fields on
-       a well-formed header (version 00, correct lengths, valid hex), or
+       a well-formed header (version 00, correct lengths, lowercase hex), or
        NONE otherwise. *)
     val decode : string ->
                    { traceId : TraceId.t, spanId : SpanId.t,
@@ -143,7 +158,9 @@ sig
     (* `toJson spans` produces the OTLP/JSON ResourceSpans structure with a
        single ResourceSpans / ScopeSpans / Spans list. Each span is encoded
        with traceId, spanId, parentSpanId (when present), name, kind,
-       startTimeUnixNano, endTimeUnixNano, attributes, events, and status. *)
+       startTimeUnixNano, endTimeUnixNano, attributes, events, and status.
+       Attributes are an array of {key, value} objects, in the order they were
+       added; the status code is an integer (0 Unset, 1 Ok, 2 Error). *)
     val toJson : span list -> Json.json
   end
 end
