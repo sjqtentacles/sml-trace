@@ -5,8 +5,10 @@
  *   toStringIndent : int -> json -> string  pretty, `n`-space indent per level
  *
  * Both re-escape strings to valid JSON and print numbers in JSON form (SML's
- * `~` sign is translated to `-`). Output of either is guaranteed to re-parse to
- * a jsonEq-equal value (see the round-trip tests). *)
+ * `~` sign is translated to `-`). Output of either re-parses to a jsonEq-equal
+ * value (see the round-trip tests), except that a caller-built NaN or infinite
+ * JReal prints as `null`; parseJson never produces one. A negative indent is
+ * treated as 0. *)
 
 structure JsonPretty =
 struct
@@ -83,7 +85,7 @@ struct
    * (`[]` / `{}`); non-empty containers put each element on its own line. *)
   fun toStringIndent n json =
       let
-        val pad = CharVector.tabulate (n, fn _ => #" ")
+        val pad = CharVector.tabulate (Int.max (0, n), fn _ => #" ")
         fun indent depth = String.concat (List.tabulate (depth, fn _ => pad))
         fun go depth json =
             case json of

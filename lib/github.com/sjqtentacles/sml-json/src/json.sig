@@ -11,10 +11,15 @@
    ~2^31. Use `asInt` to narrow to a machine `int` where you know the value
    fits the portable 32-bit range.
 
+   `JStr` and object keys hold UTF-8 bytes: `\uXXXX` escapes are decoded to
+   UTF-8 (surrogate pairs combined, a lone surrogate is an error) and raw bytes
+   0x80..0xFF pass through unvalidated.
+
    `parseJson` parses a whole document and rejects trailing garbage and empty
-   input. It returns the vendored sml-parsec `result`: `Ok v` on success or
-   `Err e` carrying the position/expected-set (`CharParsec.errorToString` renders
-   a human-readable message). Serializers live in `structure JsonPretty`
+   input, as well as reals too large for `real`. It returns the vendored
+   sml-parsec `result`: `Ok v` on success or `Err e` carrying the
+   position/expected-set (`CharParsec.errorToString` renders a human-readable
+   message). Serializers live in `structure JsonPretty`
    (`toString`, `toStringIndent`). *)
 
 signature JSON =
