@@ -26,10 +26,12 @@ itself vendors `sml-parsec`) for OTLP/JSON export.
   *nanosecond* count (~1.7e18) is stored and exported losslessly.
 - **Tracer**: pure accumulator. `startSpan` pushes a span (inheriting the
   current traceId/parent when the stack is non-empty, starting a fresh
-  trace otherwise); `endSpan` pops and records it.
+  trace otherwise; an explicit `parent = SOME spanId` takes precedence);
+  `startSpanFrom` continues a trace received from another process, e.g. from
+  `TraceContext.decode`; `endSpan` pops and records it.
 - **TraceContext**: W3C `traceparent` codec. `encode : traceId * spanId *
   flags -> string` produces `00-<32 hex>-<16 hex>-<2 hex>`; `decode`
-  validates version, lengths, hex, and rejects all-zero IDs.
+  validates version, lengths, lowercase hex, and rejects all-zero IDs.
 - **OtlpExport**: `toJson : span list -> Json.json` produces the OTLP/JSON
   `ResourceSpans` structure with a `service.name` resource, a single
   scope, and one entry per span carrying `traceId`, `spanId`,
@@ -147,27 +149,36 @@ as OTLP/JSON (output is byte-identical under MLton and Poly/ML):
               "kind": 2,
               "startTimeUnixNano": 0,
               "endTimeUnixNano": 5,
-              "attributes": {
-                "http.status_code": {
-                  "intValue": 200
+              "attributes": [
+                {
+                  "key": "http.method",
+                  "value": {
+                    "stringValue": "GET"
+                  }
                 },
-                "http.method": {
-                  "stringValue": "GET"
+                {
+                  "key": "http.status_code",
+                  "value": {
+                    "intValue": 200
+                  }
                 }
-              },
+              ],
               "events": [
                 {
                   "name": "dispatch",
                   "timeUnixNano": 1,
-                  "attributes": {
-                    "queue.size": {
-                      "intValue": 3
+                  "attributes": [
+                    {
+                      "key": "queue.size",
+                      "value": {
+                        "intValue": 3
+                      }
                     }
-                  }
+                  ]
                 }
               ],
               "status": {
-                "code": "STATUS_CODE_OK"
+                "code": 1
               }
             },
             {
@@ -178,14 +189,17 @@ as OTLP/JSON (output is byte-identical under MLton and Poly/ML):
               "startTimeUnixNano": 1,
               "endTimeUnixNano": 4,
               "parentSpanId": "1464cc6881c5ee9f",
-              "attributes": {
-                "db.statement": {
-                  "stringValue": "SELECT 1"
+              "attributes": [
+                {
+                  "key": "db.statement",
+                  "value": {
+                    "stringValue": "SELECT 1"
+                  }
                 }
-              },
+              ],
               "events": [],
               "status": {
-                "code": "STATUS_CODE_OK"
+                "code": 1
               }
             }
           ]
